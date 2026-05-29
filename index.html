@@ -1,0 +1,1961 @@
+<!DOCTYPE html>
+<html lang="ko" style="--pro-main: #16a34a; --pro-light: #4ade80; --pro-rgb: 22, 163, 74; --pro-glow: 34, 197, 94; --con-main: #ea580c; --con-light: #fb923c; --con-rgb: 234, 88, 12; --con-glow: 249, 115, 22;"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<title>CEDA 토론 진행 도구</title>
+<style>
+  :root {
+    --pro-main: #2563eb;
+    --pro-light: #60a5fa;
+    --pro-rgb: 37, 99, 235;
+    --pro-glow: 59, 130, 246;
+    --con-main: #dc2626;
+    --con-light: #f87171;
+    --con-rgb: 220, 38, 38;
+    --con-glow: 239, 68, 68;
+    --pro-label: 'A';
+    --con-label: 'B';
+  }
+  
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0a0e1a;
+    color: #fff;
+    font-family: 'Pretendard', 'Malgun Gothic', sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  
+  .stage {
+    width: 100vw;
+    height: 100vh;
+    aspect-ratio: 16 / 9;
+    max-width: calc(100vh * 16 / 9);
+    max-height: calc(100vw * 9 / 16);
+    margin: auto;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    padding: 1.5vh 2vw;
+    gap: 1.5vh;
+  }
+  
+  /* 상단 논제 */
+  .topic-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(90deg, rgba(var(--pro-rgb),0.15), rgba(var(--con-rgb),0.15));
+    border-radius: 1vh;
+    padding: 1.2vh 2vw;
+    border: 1px solid rgba(255,255,255,0.1);
+    gap: 1vw;
+  }
+  .topic-label {
+    color: #fbbf24;
+    font-weight: 700;
+    font-size: 2.2vh;
+    letter-spacing: 0.1em;
+  }
+  .topic-text {
+    flex: 1;
+    font-size: 2.8vh;
+    font-weight: 600;
+    text-align: center;
+    background: transparent;
+    color: #fff;
+    border: none;
+    outline: none;
+    font-family: inherit;
+  }
+  .topic-text:focus {
+    background: rgba(255,255,255,0.05);
+    border-radius: 0.5vh;
+  }
+  .topbar-btn {
+    background: rgba(251,191,36,0.2);
+    border: 1px solid rgba(251,191,36,0.4);
+    color: #fbbf24;
+    padding: 0.8vh 1.2vw;
+    border-radius: 0.8vh;
+    font-size: 1.7vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    white-space: nowrap;
+  }
+  .topbar-btn:hover { background: rgba(251,191,36,0.3); }
+  .topbar-btn.green {
+    background: rgba(34,197,94,0.2);
+    border-color: rgba(34,197,94,0.4);
+    color: #86efac;
+  }
+  .topbar-btn.green:hover { background: rgba(34,197,94,0.3); }
+  
+  /* 메인 영역 */
+  .main {
+    display: grid;
+    grid-template-columns: 1fr 2fr 1fr;
+    gap: 2vw;
+    align-items: stretch;
+  }
+  
+  .team {
+    display: flex;
+    flex-direction: column;
+    border-radius: 1.5vh;
+    padding: 2vh 1.5vw;
+    border: 3px solid transparent;
+    transition: all 0.3s;
+  }
+  .team.pro {
+    background: linear-gradient(135deg, rgba(var(--pro-rgb),0.25), rgba(var(--pro-rgb),0.08));
+    border-color: rgba(var(--pro-glow),0.4);
+  }
+  .team.con {
+    background: linear-gradient(135deg, rgba(var(--con-rgb),0.25), rgba(var(--con-rgb),0.08));
+    border-color: rgba(var(--con-glow),0.4);
+  }
+  .team.active {
+    border-width: 4px;
+    transform: scale(1.02);
+  }
+  .team.pro.active {
+    border-color: var(--pro-light);
+    box-shadow: 0 0 4vh rgba(var(--pro-glow),0.6);
+  }
+  .team.con.active {
+    border-color: var(--con-light);
+    box-shadow: 0 0 4vh rgba(var(--con-glow),0.6);
+  }
+  
+  .team-label {
+    font-size: 2vh;
+    font-weight: 600;
+    opacity: 0.7;
+    margin-bottom: 0.5vh;
+  }
+  .team-name {
+    font-size: 3.5vh;
+    font-weight: 800;
+    margin-bottom: 1.5vh;
+    background: transparent;
+    color: #fff;
+    border: none;
+    outline: none;
+    font-family: inherit;
+    width: 100%;
+  }
+  .team-name:focus {
+    background: rgba(255,255,255,0.05);
+    border-radius: 0.5vh;
+    padding: 0.3vh;
+  }
+  .team-position {
+    font-size: 5vh;
+    font-weight: 900;
+    margin-bottom: 1vh;
+  }
+  .pro .team-position { color: var(--pro-light); }
+  .con .team-position { color: var(--con-light); }
+  
+  .prep-section {
+    margin-top: auto;
+    padding-top: 2vh;
+    border-top: 1px solid rgba(255,255,255,0.15);
+  }
+  .prep-label {
+    font-size: 1.6vh;
+    opacity: 0.6;
+    margin-bottom: 0.8vh;
+  }
+  .prep-time {
+    font-size: 3.5vh;
+    font-weight: 700;
+    margin-bottom: 1vh;
+    font-variant-numeric: tabular-nums;
+  }
+  .prep-btn {
+    width: 100%;
+    padding: 1.2vh;
+    border: none;
+    border-radius: 0.8vh;
+    font-size: 1.8vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.2s;
+    color: #fff;
+  }
+  .pro .prep-btn { background: var(--pro-main); }
+  .con .prep-btn { background: var(--con-main); }
+  .prep-btn:hover { filter: brightness(1.2); }
+  .prep-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .prep-btn.active { background: #f59e0b !important; animation: pulse 1s infinite; }
+  
+  @keyframes pulse {
+    0%,100% { transform: scale(1); }
+    50% { transform: scale(1.03); }
+  }
+  
+  /* 중앙 타이머 */
+  .center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255,255,255,0.03);
+    border-radius: 1.5vh;
+    padding: 2vh;
+    position: relative;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .stage-name {
+    font-size: 3.2vh;
+    font-weight: 700;
+    margin-bottom: 1vh;
+    color: #fbbf24;
+    text-align: center;
+  }
+  .stage-counter {
+    font-size: 1.8vh;
+    opacity: 0.6;
+    margin-bottom: 1.5vh;
+  }
+  .timer {
+    font-size: 18vh;
+    font-weight: 900;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    color: #fff;
+    transition: color 0.3s;
+  }
+  .timer.warning { color: #fbbf24; }
+  .timer.danger { color: #ef4444; animation: blink 0.5s infinite; }
+  
+  @keyframes blink {
+    0%,100% { opacity: 1; }
+    50% { opacity: 0.6; }
+  }
+  
+  .speaker-tag {
+    margin-top: 1.5vh;
+    padding: 0.8vh 2vw;
+    border-radius: 5vh;
+    font-size: 2.2vh;
+    font-weight: 700;
+  }
+  .speaker-tag.pro { background: var(--pro-main); }
+  .speaker-tag.con { background: var(--con-main); }
+  .speaker-tag.both { background: #6b7280; }
+  
+  .hint {
+    position: absolute;
+    bottom: 0.5vh;
+    right: 1vw;
+    font-size: 1.2vh;
+    opacity: 0.4;
+  }
+  
+  /* 하단 */
+  .bottom {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 2vw;
+    align-items: center;
+  }
+  
+  .progress {
+    display: flex;
+    gap: 0.5vw;
+    background: rgba(255,255,255,0.04);
+    padding: 1vh;
+    border-radius: 1vh;
+    overflow-x: auto;
+  }
+  .step {
+    flex: 1;
+    min-width: 6vw;
+    padding: 0.8vh 0.5vw;
+    border-radius: 0.6vh;
+    font-size: 1.3vh;
+    font-weight: 600;
+    text-align: center;
+    background: rgba(255,255,255,0.05);
+    color: rgba(255,255,255,0.4);
+    cursor: pointer;
+    transition: all 0.2s;
+    border: 2px solid transparent;
+    line-height: 1.3;
+  }
+  .step.done { background: rgba(34,197,94,0.2); color: #86efac; }
+  .step.current {
+    background: #fbbf24;
+    color: #0a0e1a;
+    border-color: #fff;
+    box-shadow: 0 0 2vh rgba(251,191,36,0.5);
+  }
+  .step .step-num { font-size: 1.1vh; opacity: 0.7; display: block; }
+  
+  .controls {
+    display: flex;
+    gap: 0.8vw;
+  }
+  .ctrl-btn {
+    padding: 1.5vh 1.5vw;
+    border: none;
+    border-radius: 1vh;
+    font-size: 1.8vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.2s;
+    background: rgba(255,255,255,0.1);
+    color: #fff;
+    white-space: nowrap;
+  }
+  .ctrl-btn:hover { background: rgba(255,255,255,0.2); }
+  .ctrl-btn.primary {
+    background: #22c55e;
+    font-size: 2.2vh;
+    padding: 1.5vh 2.5vw;
+  }
+  .ctrl-btn.primary.paused { background: #f59e0b; }
+  .ctrl-btn.danger { background: rgba(239,68,68,0.3); }
+  .ctrl-btn.danger:hover { background: rgba(239,68,68,0.5); }
+  
+  /* ========== 인트로 화면 ========== */
+  .intro-overlay {
+    position: fixed;
+    inset: 0;
+    background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    padding: 3vh 2vw;
+    overflow-y: auto;
+  }
+  .intro-overlay.hidden {
+    display: none;
+  }
+  
+  .intro-card {
+    max-width: 900px;
+    width: 100%;
+    text-align: center;
+  }
+  
+  .intro-mark {
+    font-size: 1.7vh;
+    color: #fbbf24;
+    letter-spacing: 0.3em;
+    margin-bottom: 2vh;
+    opacity: 0.9;
+  }
+  .intro-greeting {
+    font-size: 5vh;
+    font-weight: 800;
+    margin-bottom: 1.5vh;
+    line-height: 1.3;
+    background: linear-gradient(120deg, #fff, #fbbf24);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .intro-subtitle {
+    font-size: 2.2vh;
+    opacity: 0.75;
+    margin-bottom: 4vh;
+    line-height: 1.5;
+  }
+  
+  .intro-rules {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5vh 2vw;
+    margin-bottom: 4vh;
+    text-align: left;
+  }
+  .rule {
+    display: flex;
+    gap: 1.2vw;
+    align-items: flex-start;
+    background: rgba(255,255,255,0.04);
+    padding: 1.8vh 1.5vw;
+    border-radius: 1vh;
+    border: 1px solid rgba(255,255,255,0.06);
+  }
+  .rule-icon {
+    font-size: 3.5vh;
+    flex-shrink: 0;
+  }
+  .rule-text { flex: 1; }
+  .rule-title {
+    font-size: 2vh;
+    font-weight: 700;
+    margin-bottom: 0.5vh;
+    color: #fff;
+  }
+  .rule-desc {
+    font-size: 1.6vh;
+    line-height: 1.5;
+    opacity: 0.7;
+  }
+  
+  .intro-closing {
+    font-size: 2vh;
+    opacity: 0.85;
+    margin-bottom: 3vh;
+    line-height: 1.6;
+    font-style: italic;
+    color: #fbbf24;
+  }
+  
+  .intro-btn {
+    padding: 2vh 4vw;
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    color: #fff;
+    border: none;
+    border-radius: 1vh;
+    font-size: 2.4vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.2s;
+    box-shadow: 0 4px 20px rgba(34,197,94,0.3);
+  }
+  .intro-btn:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 25px rgba(34,197,94,0.5);
+  }
+  
+  /* ========== 설정 모달 ========== */
+  .modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.85);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    backdrop-filter: blur(8px);
+  }
+  .modal-overlay.show { display: flex; }
+  
+  .modal {
+    background: #141a2e;
+    border-radius: 1.5vh;
+    width: 92vw;
+    max-width: 1300px;
+    height: 90vh;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid rgba(255,255,255,0.1);
+    overflow: hidden;
+  }
+  .modal-header {
+    padding: 2vh 2vw;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .modal-title {
+    font-size: 2.6vh;
+    font-weight: 800;
+    color: #fbbf24;
+  }
+  .modal-close {
+    background: rgba(255,255,255,0.1);
+    border: none;
+    color: #fff;
+    width: 4vh;
+    height: 4vh;
+    border-radius: 50%;
+    cursor: pointer;
+    font-size: 2vh;
+    font-family: inherit;
+  }
+  
+  /* 탭 */
+  .tabs {
+    display: flex;
+    gap: 0.5vw;
+    padding: 1vh 2vw 0;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+  }
+  .tab-btn {
+    background: transparent;
+    border: none;
+    color: rgba(255,255,255,0.5);
+    padding: 1.2vh 1.5vw;
+    font-size: 1.8vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    border-bottom: 3px solid transparent;
+    margin-bottom: -1px;
+  }
+  .tab-btn:hover { color: rgba(255,255,255,0.8); }
+  .tab-btn.active {
+    color: #fbbf24;
+    border-bottom-color: #fbbf24;
+  }
+  
+  .modal-body {
+    flex: 1;
+    padding: 2vh 2vw;
+    overflow-y: auto;
+    position: relative;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  
+  .modal-footer {
+    padding: 1.5vh 2vw;
+    border-top: 1px solid rgba(255,255,255,0.1);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1vw;
+  }
+  
+  /* 단계 탭 */
+  .stage-tab-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2vw;
+  }
+  .preset-section h3, .stages-section h3, .prep-config h3, .palette-section h3 {
+    font-size: 1.9vh;
+    margin-bottom: 1.2vh;
+    color: #fbbf24;
+    font-weight: 700;
+  }
+  
+  .preset-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1vh;
+    margin-bottom: 2.5vh;
+  }
+  .preset-btn {
+    padding: 1.5vh 1vw;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #fff;
+    border-radius: 0.8vh;
+    cursor: pointer;
+    font-family: inherit;
+    text-align: left;
+    transition: all 0.2s;
+  }
+  .preset-btn:hover {
+    background: rgba(251,191,36,0.15);
+    border-color: rgba(251,191,36,0.5);
+  }
+  .preset-btn.active {
+    background: rgba(251,191,36,0.2);
+    border-color: #fbbf24;
+    box-shadow: 0 0 0 2px rgba(251,191,36,0.3);
+  }
+  .preset-btn.active .preset-name::before {
+    content: '✓ ';
+    color: #fbbf24;
+  }
+  .preset-name {
+    font-size: 1.8vh;
+    font-weight: 700;
+    margin-bottom: 0.5vh;
+  }
+  .preset-desc {
+    font-size: 1.4vh;
+    opacity: 0.6;
+  }
+  
+  .preset-toast {
+    position: absolute;
+    top: 2vh;
+    left: 50%;
+    transform: translateX(-50%) translateY(-2vh);
+    background: #22c55e;
+    color: #fff;
+    padding: 1.2vh 2vw;
+    border-radius: 0.8vh;
+    font-size: 1.7vh;
+    font-weight: 700;
+    opacity: 0;
+    transition: all 0.3s;
+    pointer-events: none;
+    z-index: 200;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+  }
+  .preset-toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  
+  .prep-config {
+    background: rgba(255,255,255,0.03);
+    padding: 1.5vh 1.5vw;
+    border-radius: 0.8vh;
+  }
+  .prep-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 1vw;
+    align-items: center;
+    margin-bottom: 1vh;
+  }
+  .prep-row:last-child { margin-bottom: 0; }
+  .prep-row label {
+    font-size: 1.7vh;
+    font-weight: 600;
+  }
+  .prep-row input {
+    width: 6vw;
+    background: rgba(0,0,0,0.3);
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #fff;
+    padding: 0.8vh;
+    border-radius: 0.5vh;
+    font-family: inherit;
+    font-size: 1.7vh;
+    text-align: center;
+    outline: none;
+  }
+  
+  .stage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8vh;
+  }
+  .stage-row {
+    display: grid;
+    grid-template-columns: 3vh 1fr 6vw 5vw 6vw 4vh;
+    gap: 0.8vw;
+    align-items: center;
+    background: rgba(255,255,255,0.04);
+    padding: 1vh 1vw;
+    border-radius: 0.8vh;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .stage-num {
+    font-size: 1.6vh;
+    font-weight: 700;
+    color: #fbbf24;
+    text-align: center;
+  }
+  .stage-row input[type="text"], .stage-row input[type="number"] {
+    background: rgba(0,0,0,0.3);
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #fff;
+    padding: 0.8vh 0.5vw;
+    border-radius: 0.5vh;
+    font-family: inherit;
+    font-size: 1.6vh;
+    outline: none;
+  }
+  .stage-row input[type="number"] {
+    text-align: center;
+    width: 100%;
+  }
+  .stage-row input:focus { border-color: #fbbf24; }
+  .stage-row select {
+    background: rgba(0,0,0,0.3);
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #fff;
+    padding: 0.8vh 0.3vw;
+    border-radius: 0.5vh;
+    font-family: inherit;
+    font-size: 1.5vh;
+    outline: none;
+    cursor: pointer;
+  }
+  .stage-row select.pro { color: var(--pro-light); }
+  .stage-row select.con { color: var(--con-light); }
+  .stage-row select.both { color: #fbbf24; }
+  .stage-row .delete-btn {
+    background: rgba(239,68,68,0.2);
+    border: none;
+    color: #f87171;
+    width: 100%;
+    height: 3.5vh;
+    border-radius: 0.5vh;
+    cursor: pointer;
+    font-size: 1.8vh;
+    font-family: inherit;
+  }
+  .stage-row .delete-btn:hover { background: rgba(239,68,68,0.4); }
+  
+  .stage-list-header {
+    display: grid;
+    grid-template-columns: 3vh 1fr 6vw 5vw 6vw 4vh;
+    gap: 0.8vw;
+    padding: 0 1vw 0.8vh;
+    font-size: 1.3vh;
+    opacity: 0.5;
+    font-weight: 600;
+    text-align: center;
+  }
+  .stage-list-header span:nth-child(2) { text-align: left; }
+  
+  .add-stage-btn {
+    margin-top: 1vh;
+    padding: 1.2vh;
+    background: rgba(34,197,94,0.15);
+    border: 1px dashed rgba(34,197,94,0.5);
+    color: #86efac;
+    border-radius: 0.8vh;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 1.6vh;
+    font-weight: 600;
+    width: 100%;
+  }
+  .add-stage-btn:hover { background: rgba(34,197,94,0.25); }
+  
+  .total-time {
+    font-size: 1.6vh;
+    color: #fbbf24;
+    font-weight: 600;
+  }
+  
+  .modal-btn {
+    padding: 1.4vh 2vw;
+    border: none;
+    border-radius: 0.8vh;
+    font-size: 1.8vh;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .modal-btn.primary { background: #22c55e; color: #fff; }
+  .modal-btn.primary:hover { background: #16a34a; }
+  .modal-btn.secondary { background: rgba(255,255,255,0.1); color: #fff; }
+  .modal-btn.secondary:hover { background: rgba(255,255,255,0.2); }
+  
+  /* 색상 팔레트 탭 */
+  .palette-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 1.5vh;
+  }
+  .palette-card {
+    background: rgba(255,255,255,0.04);
+    border: 2px solid rgba(255,255,255,0.1);
+    border-radius: 1vh;
+    padding: 2vh 1.5vw;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .palette-card:hover {
+    background: rgba(255,255,255,0.08);
+    border-color: rgba(255,255,255,0.3);
+    transform: translateY(-2px);
+  }
+  .palette-card.active {
+    border-color: #fbbf24;
+    background: rgba(251,191,36,0.1);
+    box-shadow: 0 0 0 2px rgba(251,191,36,0.3);
+  }
+  .palette-card.active .palette-name::before {
+    content: '✓ ';
+    color: #fbbf24;
+  }
+  .palette-name {
+    font-size: 1.9vh;
+    font-weight: 700;
+    margin-bottom: 0.5vh;
+  }
+  .palette-desc {
+    font-size: 1.4vh;
+    opacity: 0.6;
+    margin-bottom: 1.5vh;
+  }
+  .palette-preview {
+    display: flex;
+    gap: 1vw;
+    align-items: center;
+  }
+  .palette-chip {
+    flex: 1;
+    padding: 1.5vh 1vw;
+    border-radius: 0.6vh;
+    font-size: 1.6vh;
+    font-weight: 700;
+    text-align: center;
+    color: #fff;
+  }
+  
+  .intro-toggle {
+    margin-top: 3vh;
+    background: rgba(255,255,255,0.03);
+    padding: 1.5vh 1.5vw;
+    border-radius: 0.8vh;
+    display: flex;
+    align-items: center;
+    gap: 1vw;
+  }
+  .intro-toggle label {
+    font-size: 1.7vh;
+    font-weight: 600;
+    cursor: pointer;
+    flex: 1;
+  }
+  .intro-toggle input[type="checkbox"] {
+    width: 2.5vh;
+    height: 2.5vh;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<!-- 인트로 화면 -->
+<div class="intro-overlay hidden" id="introOverlay">
+  <div class="intro-card">
+    <div class="intro-mark">CEDA DEBATE · 토론 안내</div>
+    <div class="intro-greeting">오늘의 토론, 잘 부탁드려요</div>
+    <div class="intro-subtitle">시작하기 전에, 우리 함께 기억해요</div>
+    
+    <div class="intro-rules">
+      <div class="rule">
+        <div class="rule-icon">🎤</div>
+        <div class="rule-text">
+          <div class="rule-title">발언 시간을 지켜주세요</div>
+          <div class="rule-desc">친구에게도 말할 시간이 필요하니까요. 마지막 30초가 되면 화면이 노란색으로 바뀝니다.</div>
+        </div>
+      </div>
+      <div class="rule">
+        <div class="rule-icon">👂</div>
+        <div class="rule-text">
+          <div class="rule-title">끝까지 들어주세요</div>
+          <div class="rule-desc">상대의 말을 끊지 않고, 메모하며 들어보세요. 듣는 자세가 토론자의 첫 번째 무기예요.</div>
+        </div>
+      </div>
+      <div class="rule">
+        <div class="rule-icon">💡</div>
+        <div class="rule-text">
+          <div class="rule-title">근거로 말해요</div>
+          <div class="rule-desc">"제 생각엔..." 보다 "이 자료에 따르면..."이 토론을 더 깊게 만들어요.</div>
+        </div>
+      </div>
+      <div class="rule">
+        <div class="rule-icon">🤝</div>
+        <div class="rule-text">
+          <div class="rule-title">의견을 비판하되 사람은 존중해요</div>
+          <div class="rule-desc">"그 의견은 동의하기 어려워요"는 괜찮아요. "너는 왜 그래"는 괜찮지 않아요.</div>
+        </div>
+      </div>
+      <div class="rule">
+        <div class="rule-icon">📝</div>
+        <div class="rule-text">
+          <div class="rule-title">메모하며 들어요</div>
+          <div class="rule-desc">상대의 말에서 빈틈을 찾고, 내 말을 다듬는 시간이 토론에서 가장 빛나는 순간이에요.</div>
+        </div>
+      </div>
+      <div class="rule">
+        <div class="rule-icon">🌱</div>
+        <div class="rule-text">
+          <div class="rule-title">이기는 게 전부가 아니에요</div>
+          <div class="rule-desc">오늘 토론을 통해 한 뼘 더 깊이 생각하게 됐다면, 우리 모두 이긴 거예요.</div>
+        </div>
+      </div>
+    </div>
+    
+    <div class="intro-closing">"논제 앞에서 우리는 모두 같은 편입니다."</div>
+    
+    <button class="intro-btn" onclick="closeIntro()">자, 시작해볼까요</button>
+  </div>
+</div>
+
+<div class="stage">
+  <!-- 논제 영역 -->
+  <div class="topic-bar">
+    <span class="topic-label">논제</span>
+    <input class="topic-text" id="topicInput" value="논제를 입력하세요 (클릭하여 수정)">
+    <button class="topbar-btn" onclick="showIntro()" title="유의사항 다시 보기">📖 안내</button>
+    <button class="topbar-btn green" onclick="downloadHTML()">⬇ 다운로드</button>
+    <button class="topbar-btn" onclick="openSettings()">⚙ 설정</button>
+  </div>
+  
+  <!-- 메인 영역 -->
+  <div class="main">
+    <div class="team pro" id="teamPro">
+      <div class="team-label" id="proLabel">A · 찬성</div>
+      <input class="team-name" id="proName" value="찬성팀">
+      <div class="team-position">찬성</div>
+      <div class="prep-section">
+        <div class="prep-label" id="proPrepLabel">작전시간 (총 05:00)</div>
+        <div class="prep-time" id="proPrep">05:00</div>
+        <button class="prep-btn" id="proPrepBtn" onclick="togglePrep('pro')">작전시간 시작</button>
+      </div>
+    </div>
+    
+    <div class="center">
+      <div class="stage-name" id="stageName">대기 중</div>
+      <div class="stage-counter" id="stageCounter">시작 버튼을 눌러주세요</div>
+      <div class="timer" id="timer">00:00</div>
+      <div class="speaker-tag both" id="speakerTag">준비</div>
+      <div class="hint">Space: 시작/정지 · ←→: 이전/다음</div>
+    </div>
+    
+    <div class="team con" id="teamCon">
+      <div class="team-label" id="conLabel">B · 반대</div>
+      <input class="team-name" id="conName" value="반대팀">
+      <div class="team-position">반대</div>
+      <div class="prep-section">
+        <div class="prep-label" id="conPrepLabel">작전시간 (총 05:00)</div>
+        <div class="prep-time" id="conPrep">05:00</div>
+        <button class="prep-btn" id="conPrepBtn" onclick="togglePrep('con')">작전시간 시작</button>
+      </div>
+    </div>
+  </div>
+  
+  <div class="bottom">
+    <div class="progress" id="progress"><div class="step"><span class="step-num">1</span>찬성 1입론<br><span style="font-size:1vh;opacity:0.7">03:00</span></div><div class="step"><span class="step-num">2</span>반대 교차<br><span style="font-size:1vh;opacity:0.7">02:00</span></div><div class="step"><span class="step-num">3</span>반대 1입론<br><span style="font-size:1vh;opacity:0.7">03:00</span></div><div class="step"><span class="step-num">4</span>찬성 교차<br><span style="font-size:1vh;opacity:0.7">02:00</span></div><div class="step"><span class="step-num">5</span>찬성 2입론<br><span style="font-size:1vh;opacity:0.7">03:00</span></div><div class="step"><span class="step-num">6</span>반대 교차<br><span style="font-size:1vh;opacity:0.7">02:00</span></div><div class="step"><span class="step-num">7</span>반대 2입론<br><span style="font-size:1vh;opacity:0.7">03:00</span></div><div class="step"><span class="step-num">8</span>찬성 교차<br><span style="font-size:1vh;opacity:0.7">02:00</span></div><div class="step"><span class="step-num">9</span>반대 최종<br><span style="font-size:1vh;opacity:0.7">03:00</span></div><div class="step"><span class="step-num">10</span>찬성 최종<br><span style="font-size:1vh;opacity:0.7">03:00</span></div></div>
+    <div class="controls">
+      <button class="ctrl-btn" onclick="prevStage()">◀ 이전</button>
+      <button class="ctrl-btn primary" id="playBtn" onclick="togglePlay()">▶ 시작</button>
+      <button class="ctrl-btn" onclick="nextStage()">다음 ▶</button>
+      <button class="ctrl-btn danger" onclick="resetAll()">초기화</button>
+    </div>
+  </div>
+</div>
+
+<!-- 설정 모달 -->
+<div class="modal-overlay" id="settingsModal">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title">⚙ 토론 설정</div>
+      <button class="modal-close" onclick="closeSettings()">✕</button>
+    </div>
+    
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('stages')">🎙 토론 단계 · 시간</button>
+      <button class="tab-btn" onclick="switchTab('palette')">🎨 색상 팔레트</button>
+    </div>
+    
+    <div class="modal-body">
+      <div class="preset-toast" id="presetToast"></div>
+      
+      <!-- 단계/시간 탭 -->
+      <div class="tab-pane active" id="tab-stages">
+        <div class="stage-tab-grid">
+          <div>
+            <div class="preset-section">
+              <h3>📋 프리셋 불러오기</h3>
+              <div class="preset-grid" id="presetGrid"></div>
+            </div>
+            
+            <div class="prep-config">
+              <h3>⏸ 작전시간 (Prep Time)</h3>
+              <div class="prep-row">
+                <label>찬성팀 (분)</label>
+                <input type="number" id="proPrepInput" min="0" max="30" step="0.5" value="5">
+              </div>
+              <div class="prep-row">
+                <label>반대팀 (분)</label>
+                <input type="number" id="conPrepInput" min="0" max="30" step="0.5" value="5">
+              </div>
+            </div>
+          </div>
+          
+          <div class="stages-section">
+            <h3>🎙 토론 단계 편집</h3>
+            <div class="stage-list-header">
+              <span>#</span>
+              <span>단계 이름</span>
+              <span>분</span>
+              <span>초</span>
+              <span>발언자</span>
+              <span></span>
+            </div>
+            <div class="stage-list" id="stageList"></div>
+            <button class="add-stage-btn" onclick="addStage()">+ 단계 추가</button>
+          </div>
+        </div>
+      </div>
+      
+      <!-- 색상 팔레트 탭 -->
+      <div class="tab-pane" id="tab-palette">
+        <div class="palette-section">
+          <h3>🎨 찬성·반대 팀 색상 선택</h3>
+          <p style="font-size:1.5vh;opacity:0.6;margin-bottom:2vh;line-height:1.5">
+            파랑·빨강은 정치색이 강하다는 의견이 있어, 다양한 색상 조합을 준비했어요. 토론 분위기에 맞는 팔레트를 골라보세요.
+          </p>
+          <div class="palette-grid" id="paletteGrid"></div>
+        </div>
+        
+        <div class="intro-toggle">
+          <label for="introToggle">🚪 처음 시작 시 토론 안내 화면 표시</label>
+          <input type="checkbox" id="introToggle" checked="">
+        </div>
+      </div>
+    </div>
+    
+    <div class="modal-footer">
+      <div class="total-time" id="totalTime"></div>
+      <div style="display:flex;gap:0.8vw">
+        <button class="modal-btn secondary" onclick="closeSettings()">취소</button>
+        <button class="modal-btn primary" onclick="saveSettings()">✓ 저장하고 적용</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ========== 색상 팔레트 ==========
+  const palettes = {
+    classic: {
+      name: '클래식',
+      desc: '전통적인 파랑·빨강 (정치적 인상이 있을 수 있음)',
+      pro: { main: '#2563eb', light: '#60a5fa', rgb: '37, 99, 235', glow: '59, 130, 246', label: 'A' },
+      con: { main: '#dc2626', light: '#f87171', rgb: '220, 38, 38', glow: '239, 68, 68', label: 'B' }
+    },
+    nature: {
+      name: '숲과 노을',
+      desc: '초록과 주황, 자연스럽고 따뜻한 분위기',
+      pro: { main: '#16a34a', light: '#4ade80', rgb: '22, 163, 74', glow: '34, 197, 94', label: 'A' },
+      con: { main: '#ea580c', light: '#fb923c', rgb: '234, 88, 12', glow: '249, 115, 22', label: 'B' }
+    },
+    ocean: {
+      name: '바다와 산호',
+      desc: '청록과 산호색, 부드럽고 시원한 느낌',
+      pro: { main: '#0891b2', light: '#22d3ee', rgb: '8, 145, 178', glow: '6, 182, 212', label: 'A' },
+      con: { main: '#f97316', light: '#fdba74', rgb: '249, 115, 22', glow: '251, 146, 60', label: 'B' }
+    },
+    mint: {
+      name: '민트와 라벤더',
+      desc: '민트와 보라, 차분하고 세련된 분위기',
+      pro: { main: '#14b8a6', light: '#5eead4', rgb: '20, 184, 166', glow: '45, 212, 191', label: 'A' },
+      con: { main: '#a855f7', light: '#c084fc', rgb: '168, 85, 247', glow: '192, 132, 252', label: 'B' }
+    },
+    autumn: {
+      name: '단풍과 밤하늘',
+      desc: '진한 빨강과 인디고, 깊이 있는 분위기',
+      pro: { main: '#4f46e5', light: '#818cf8', rgb: '79, 70, 229', glow: '99, 102, 241', label: 'A' },
+      con: { main: '#b91c1c', light: '#ef4444', rgb: '185, 28, 28', glow: '220, 38, 38', label: 'B' }
+    },
+    mono: {
+      name: '모노톤 (정치색 제로)',
+      desc: '밝은 회색과 어두운 회색, 완전 중립',
+      pro: { main: '#94a3b8', light: '#cbd5e1', rgb: '148, 163, 184', glow: '148, 163, 184', label: 'A' },
+      con: { main: '#475569', light: '#94a3b8', rgb: '71, 85, 105', glow: '71, 85, 105', label: 'B' }
+    }
+  };
+  
+  // ========== 프리셋 ==========
+  const presets = {
+    ceda: {
+      name: 'CEDA 표준 (한국 학교)',
+      desc: '입론·교차조사 각 2회 + 최종변론',
+      prepPro: 5, prepCon: 5,
+      stages: [
+        { name: '찬성 제1입론', sec: 180, side: 'pro', short: '찬성 1입론' },
+        { name: '반대 교차조사', sec: 120, side: 'con', short: '반대 교차' },
+        { name: '반대 제1입론', sec: 180, side: 'con', short: '반대 1입론' },
+        { name: '찬성 교차조사', sec: 120, side: 'pro', short: '찬성 교차' },
+        { name: '찬성 제2입론', sec: 180, side: 'pro', short: '찬성 2입론' },
+        { name: '반대 교차조사', sec: 120, side: 'con', short: '반대 교차' },
+        { name: '반대 제2입론', sec: 180, side: 'con', short: '반대 2입론' },
+        { name: '찬성 교차조사', sec: 120, side: 'pro', short: '찬성 교차' },
+        { name: '반대 최종변론', sec: 180, side: 'con', short: '반대 최종' },
+        { name: '찬성 최종변론', sec: 180, side: 'pro', short: '찬성 최종' },
+      ]
+    },
+    cedaShort: {
+      name: 'CEDA 축약형 (수업용)',
+      desc: '입론 1회 + 교차조사 + 최종변론',
+      prepPro: 3, prepCon: 3,
+      stages: [
+        { name: '찬성 입론', sec: 180, side: 'pro', short: '찬성 입론' },
+        { name: '반대 교차조사', sec: 90, side: 'con', short: '반대 교차' },
+        { name: '반대 입론', sec: 180, side: 'con', short: '반대 입론' },
+        { name: '찬성 교차조사', sec: 90, side: 'pro', short: '찬성 교차' },
+        { name: '반대 최종변론', sec: 120, side: 'con', short: '반대 최종' },
+        { name: '찬성 최종변론', sec: 120, side: 'pro', short: '찬성 최종' },
+      ]
+    },
+    parli: {
+      name: '의회식 토론',
+      desc: '정부·야당 입론 + 최종연설',
+      prepPro: 0, prepCon: 0,
+      stages: [
+        { name: '정부 제1입론', sec: 420, side: 'pro', short: '정부 1입론' },
+        { name: '야당 제1입론', sec: 480, side: 'con', short: '야당 1입론' },
+        { name: '정부 제2입론', sec: 480, side: 'pro', short: '정부 2입론' },
+        { name: '야당 제2입론', sec: 480, side: 'con', short: '야당 2입론' },
+        { name: '야당 최종연설', sec: 240, side: 'con', short: '야당 최종' },
+        { name: '정부 최종연설', sec: 300, side: 'pro', short: '정부 최종' },
+      ]
+    },
+    karpov: {
+      name: '칼 포퍼식 토론',
+      desc: '3인 1팀 입론·교차조사·반박',
+      prepPro: 8, prepCon: 8,
+      stages: [
+        { name: '찬성 1번 입론', sec: 360, side: 'pro', short: '찬성 1입론' },
+        { name: '반대 3번 교차조사', sec: 180, side: 'con', short: '반대 교차' },
+        { name: '반대 1번 입론', sec: 360, side: 'con', short: '반대 1입론' },
+        { name: '찬성 3번 교차조사', sec: 180, side: 'pro', short: '찬성 교차' },
+        { name: '찬성 2번 반박', sec: 300, side: 'pro', short: '찬성 반박' },
+        { name: '반대 1번 교차조사', sec: 180, side: 'con', short: '반대 교차' },
+        { name: '반대 2번 반박', sec: 300, side: 'con', short: '반대 반박' },
+        { name: '찬성 1번 교차조사', sec: 180, side: 'pro', short: '찬성 교차' },
+        { name: '찬성 3번 최종변론', sec: 300, side: 'pro', short: '찬성 최종' },
+        { name: '반대 3번 최종변론', sec: 300, side: 'con', short: '반대 최종' },
+      ]
+    },
+    classroom: {
+      name: '교실용 간이 토론',
+      desc: '짧고 빠르게, 발표·질의 위주',
+      prepPro: 2, prepCon: 2,
+      stages: [
+        { name: '찬성 입론', sec: 120, side: 'pro', short: '찬성 입론' },
+        { name: '반대 입론', sec: 120, side: 'con', short: '반대 입론' },
+        { name: '자유 토론', sec: 240, side: 'both', short: '자유 토론' },
+        { name: '찬성 정리발언', sec: 60, side: 'pro', short: '찬성 정리' },
+        { name: '반대 정리발언', sec: 60, side: 'con', short: '반대 정리' },
+      ]
+    },
+    custom: {
+      name: '빈 양식부터 시작',
+      desc: '단계를 직접 처음부터 추가',
+      prepPro: 0, prepCon: 0,
+      stages: []
+    },
+  };
+  
+  // ========== 상태 ==========
+  let stages = JSON.parse(JSON.stringify(presets.ceda.stages));
+  let prepConfig = { pro: 300, con: 300 };
+  let editingStages = [];
+  let activePresetKey = 'ceda';
+  let activePaletteKey = 'nature'; // 기본을 자연색으로 변경
+  let editingPaletteKey = 'nature';
+  let showIntroOnStart = true;
+  
+  let currentStage = -1;
+  let timeLeft = 0;
+  let isRunning = false;
+  let interval = null;
+  let prepTime = { pro: 300, con: 300 };
+  let prepRunning = null;
+  let prepInterval = null;
+  
+  // ========== 유틸 ==========
+  function fmt(s) {
+    s = Math.max(0, s);
+    const m = Math.floor(s / 60);
+    const sec = s % 60;
+    return `${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+  }
+  
+  // ========== 팔레트 적용 ==========
+  function applyPalette(key) {
+    const p = palettes[key];
+    const root = document.documentElement;
+    root.style.setProperty('--pro-main', p.pro.main);
+    root.style.setProperty('--pro-light', p.pro.light);
+    root.style.setProperty('--pro-rgb', p.pro.rgb);
+    root.style.setProperty('--pro-glow', p.pro.glow);
+    root.style.setProperty('--con-main', p.con.main);
+    root.style.setProperty('--con-light', p.con.light);
+    root.style.setProperty('--con-rgb', p.con.rgb);
+    root.style.setProperty('--con-glow', p.con.glow);
+    document.getElementById('proLabel').textContent = `${p.pro.label} · 찬성`;
+    document.getElementById('conLabel').textContent = `${p.con.label} · 반대`;
+    activePaletteKey = key;
+  }
+  
+  function renderPalettes() {
+    const grid = document.getElementById('paletteGrid');
+    grid.innerHTML = '';
+    Object.entries(palettes).forEach(([key, p]) => {
+      const card = document.createElement('div');
+      card.className = 'palette-card' + (key === editingPaletteKey ? ' active' : '');
+      card.onclick = () => {
+        editingPaletteKey = key;
+        applyPalette(key); // 즉시 미리보기
+        renderPalettes();
+      };
+      card.innerHTML = `
+        <div class="palette-name">${p.name}</div>
+        <div class="palette-desc">${p.desc}</div>
+        <div class="palette-preview">
+          <div class="palette-chip" style="background:${p.pro.main}">찬성</div>
+          <div class="palette-chip" style="background:${p.con.main}">반대</div>
+        </div>
+      `;
+      grid.appendChild(card);
+    });
+  }
+  
+  // ========== 진행바 ==========
+  function buildProgress() {
+    const el = document.getElementById('progress');
+    el.innerHTML = '';
+    if (stages.length === 0) {
+      el.innerHTML = '<div style="flex:1;text-align:center;padding:1.5vh;opacity:0.5;font-size:1.5vh">⚙ 설정에서 토론 단계를 추가해주세요</div>';
+      return;
+    }
+    stages.forEach((s, i) => {
+      const div = document.createElement('div');
+      div.className = 'step';
+      div.innerHTML = `<span class="step-num">${i+1}</span>${s.short || s.name}<br><span style="font-size:1vh;opacity:0.7">${fmt(s.sec)}</span>`;
+      div.onclick = () => jumpTo(i);
+      el.appendChild(div);
+    });
+  }
+  
+  function updateProgress() {
+    const steps = document.querySelectorAll('.step');
+    steps.forEach((step, i) => {
+      step.classList.remove('done', 'current');
+      if (i < currentStage) step.classList.add('done');
+      if (i === currentStage) step.classList.add('current');
+    });
+  }
+  
+  // ========== 디스플레이 ==========
+  function updateDisplay() {
+    const timer = document.getElementById('timer');
+    const stageName = document.getElementById('stageName');
+    const stageCounter = document.getElementById('stageCounter');
+    const speakerTag = document.getElementById('speakerTag');
+    const teamPro = document.getElementById('teamPro');
+    const teamCon = document.getElementById('teamCon');
+    
+    teamPro.classList.remove('active');
+    teamCon.classList.remove('active');
+    
+    if (currentStage < 0 || stages.length === 0) {
+      timer.textContent = '00:00';
+      stageName.textContent = stages.length === 0 ? '단계 없음' : '대기 중';
+      stageCounter.textContent = stages.length === 0 ? '⚙ 설정에서 토론 단계를 추가하세요' : '시작 버튼을 눌러주세요';
+      speakerTag.textContent = '준비';
+      speakerTag.className = 'speaker-tag both';
+    } else {
+      const s = stages[currentStage];
+      timer.textContent = fmt(timeLeft);
+      stageName.textContent = s.name;
+      stageCounter.textContent = `${currentStage+1} / ${stages.length} 단계`;
+      
+      const proName = document.getElementById('proName').value;
+      const conName = document.getElementById('conName').value;
+      
+      if (s.side === 'pro') {
+        speakerTag.textContent = `${proName} 발언`;
+        speakerTag.className = 'speaker-tag pro';
+        teamPro.classList.add('active');
+      } else if (s.side === 'con') {
+        speakerTag.textContent = `${conName} 발언`;
+        speakerTag.className = 'speaker-tag con';
+        teamCon.classList.add('active');
+      } else {
+        speakerTag.textContent = `양측 토론`;
+        speakerTag.className = 'speaker-tag both';
+        teamPro.classList.add('active');
+        teamCon.classList.add('active');
+      }
+    }
+    
+    timer.classList.remove('warning', 'danger');
+    if (currentStage >= 0 && timeLeft > 0) {
+      if (timeLeft <= 10) timer.classList.add('danger');
+      else if (timeLeft <= 30) timer.classList.add('warning');
+    }
+    
+    document.getElementById('proPrep').textContent = fmt(prepTime.pro);
+    document.getElementById('conPrep').textContent = fmt(prepTime.con);
+    document.getElementById('proPrepLabel').textContent = `작전시간 (총 ${fmt(prepConfig.pro)})`;
+    document.getElementById('conPrepLabel').textContent = `작전시간 (총 ${fmt(prepConfig.con)})`;
+    
+    const playBtn = document.getElementById('playBtn');
+    if (isRunning) {
+      playBtn.textContent = '⏸ 일시정지';
+      playBtn.classList.add('paused');
+    } else {
+      playBtn.textContent = currentStage < 0 ? '▶ 시작' : '▶ 계속';
+      playBtn.classList.remove('paused');
+    }
+    
+    document.getElementById('proPrepBtn').disabled = (prepConfig.pro === 0);
+    document.getElementById('conPrepBtn').disabled = (prepConfig.con === 0);
+    
+    updateProgress();
+  }
+  
+  // ========== 단계 제어 ==========
+  function startStage(idx) {
+    stopTimer();
+    currentStage = idx;
+    timeLeft = stages[idx].sec;
+    updateDisplay();
+  }
+  
+  function togglePlay() {
+    if (stages.length === 0) {
+      alert('토론 단계가 없습니다. ⚙ 설정에서 단계를 추가해주세요.');
+      return;
+    }
+    if (currentStage < 0) {
+      startStage(0);
+      startTimer();
+    } else if (isRunning) {
+      stopTimer();
+    } else {
+      startTimer();
+    }
+  }
+  
+  function startTimer() {
+    if (prepRunning) stopPrep();
+    isRunning = true;
+    interval = setInterval(() => {
+      timeLeft--;
+      if (timeLeft === 30 || timeLeft === 10) playBeep(440, 0.15);
+      if (timeLeft <= 0) {
+        timeLeft = 0;
+        stopTimer();
+        playBeep(880, 0.5);
+        playBeep(880, 0.5, 0.6);
+      }
+      updateDisplay();
+    }, 1000);
+    updateDisplay();
+  }
+  
+  function stopTimer() {
+    isRunning = false;
+    if (interval) { clearInterval(interval); interval = null; }
+    updateDisplay();
+  }
+  
+  function nextStage() {
+    if (stages.length === 0) return;
+    if (currentStage < stages.length - 1) {
+      startStage(currentStage + 1);
+    } else if (currentStage === stages.length - 1) {
+      stopTimer();
+      alert('모든 토론 단계가 완료되었습니다.');
+    }
+  }
+  
+  function prevStage() {
+    if (stages.length === 0) return;
+    if (currentStage > 0) {
+      startStage(currentStage - 1);
+    } else if (currentStage === 0) {
+      stopTimer();
+      currentStage = -1;
+      timeLeft = 0;
+      updateDisplay();
+    }
+  }
+  
+  function jumpTo(idx) {
+    if (confirm(`${idx+1}단계 "${stages[idx].name}"(으)로 이동하시겠습니까?`)) {
+      startStage(idx);
+    }
+  }
+  
+  function resetAll() {
+    if (!confirm('모든 진행 상황과 작전시간을 초기화하시겠습니까?')) return;
+    stopTimer();
+    stopPrep();
+    currentStage = -1;
+    timeLeft = 0;
+    prepTime = { pro: prepConfig.pro, con: prepConfig.con };
+    updateDisplay();
+  }
+  
+  // ========== 작전시간 ==========
+  function togglePrep(side) {
+    if (prepConfig[side] === 0) return;
+    if (prepRunning === side) {
+      stopPrep();
+    } else {
+      if (prepTime[side] <= 0) {
+        alert('남은 작전시간이 없습니다.');
+        return;
+      }
+      if (isRunning) stopTimer();
+      stopPrep();
+      prepRunning = side;
+      prepInterval = setInterval(() => {
+        prepTime[side]--;
+        if (prepTime[side] <= 0) {
+          prepTime[side] = 0;
+          stopPrep();
+          playBeep(880, 0.4);
+        }
+        updateDisplay();
+      }, 1000);
+      updatePrepBtns();
+    }
+  }
+  
+  function stopPrep() {
+    if (prepInterval) { clearInterval(prepInterval); prepInterval = null; }
+    prepRunning = null;
+    updatePrepBtns();
+  }
+  
+  function updatePrepBtns() {
+    const proBtn = document.getElementById('proPrepBtn');
+    const conBtn = document.getElementById('conPrepBtn');
+    proBtn.classList.toggle('active', prepRunning === 'pro');
+    conBtn.classList.toggle('active', prepRunning === 'con');
+    proBtn.textContent = prepRunning === 'pro' ? '작전시간 종료' : '작전시간 시작';
+    conBtn.textContent = prepRunning === 'con' ? '작전시간 종료' : '작전시간 시작';
+  }
+  
+  // ========== 사운드 ==========
+  let audioCtx = null;
+  function playBeep(freq, dur, delay = 0) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      setTimeout(() => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.frequency.value = freq;
+        osc.type = 'sine';
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+        osc.start();
+        osc.stop(audioCtx.currentTime + dur);
+      }, delay * 1000);
+    } catch(e) {}
+  }
+  
+  // ========== 인트로 ==========
+  function showIntro() {
+    document.getElementById('introOverlay').classList.remove('hidden');
+  }
+  function closeIntro() {
+    document.getElementById('introOverlay').classList.add('hidden');
+  }
+  
+  // ========== 설정 모달 ==========
+  function openSettings() {
+    if (isRunning) stopTimer();
+    if (prepRunning) stopPrep();
+    
+    editingStages = JSON.parse(JSON.stringify(stages));
+    editingPaletteKey = activePaletteKey;
+    document.getElementById('proPrepInput').value = prepConfig.pro / 60;
+    document.getElementById('conPrepInput').value = prepConfig.con / 60;
+    document.getElementById('introToggle').checked = showIntroOnStart;
+    
+    renderPresets();
+    renderStageList();
+    renderPalettes();
+    switchTab('stages');
+    document.getElementById('settingsModal').classList.add('show');
+  }
+  
+  function closeSettings() {
+    // 미리보기로 변경된 팔레트를 원래대로 되돌림
+    applyPalette(activePaletteKey);
+    document.getElementById('settingsModal').classList.remove('show');
+  }
+  
+  function switchTab(name) {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    event && event.target && event.target.classList.add('active');
+    if (!event) {
+      document.querySelectorAll('.tab-btn').forEach(b => {
+        if (b.textContent.includes(name === 'stages' ? '단계' : '팔레트')) b.classList.add('active');
+      });
+    }
+    document.getElementById('tab-' + name).classList.add('active');
+  }
+  
+  function renderPresets() {
+    const grid = document.getElementById('presetGrid');
+    grid.innerHTML = '';
+    Object.entries(presets).forEach(([key, p]) => {
+      const btn = document.createElement('button');
+      btn.className = 'preset-btn' + (key === activePresetKey ? ' active' : '');
+      btn.innerHTML = `<div class="preset-name">${p.name}</div><div class="preset-desc">${p.desc}</div>`;
+      btn.onclick = () => loadPreset(key);
+      grid.appendChild(btn);
+    });
+  }
+  
+  function loadPreset(key) {
+    const p = presets[key];
+    editingStages = JSON.parse(JSON.stringify(p.stages));
+    document.getElementById('proPrepInput').value = p.prepPro;
+    document.getElementById('conPrepInput').value = p.prepCon;
+    activePresetKey = key;
+    renderPresets();
+    renderStageList();
+    const toast = document.getElementById('presetToast');
+    toast.textContent = `✓ "${p.name}" 프리셋을 불러왔습니다`;
+    toast.classList.add('show');
+    setTimeout(() => toast.classList.remove('show'), 1800);
+  }
+  
+  function renderStageList() {
+    const list = document.getElementById('stageList');
+    list.innerHTML = '';
+    editingStages.forEach((s, i) => {
+      const min = Math.floor(s.sec / 60);
+      const sec = s.sec % 60;
+      const row = document.createElement('div');
+      row.className = 'stage-row';
+      row.innerHTML = `
+        <div class="stage-num">${i+1}</div>
+        <input type="text" value="${s.name}" placeholder="단계 이름" oninput="updateStage(${i},'name',this.value)" />
+        <input type="number" min="0" max="60" value="${min}" oninput="updateStageTime(${i},'min',this.value)" />
+        <input type="number" min="0" max="59" value="${sec}" oninput="updateStageTime(${i},'sec',this.value)" />
+        <select class="${s.side}" onchange="updateStage(${i},'side',this.value); this.className=this.value;">
+          <option value="pro" ${s.side==='pro'?'selected':''}>찬성</option>
+          <option value="con" ${s.side==='con'?'selected':''}>반대</option>
+          <option value="both" ${s.side==='both'?'selected':''}>양측</option>
+        </select>
+        <button class="delete-btn" onclick="deleteStage(${i})">✕</button>
+      `;
+      list.appendChild(row);
+    });
+    updateTotalTime();
+  }
+  
+  function updateStage(idx, field, value) {
+    editingStages[idx][field] = value;
+    if (field === 'name') {
+      editingStages[idx].short = value.length > 8 ? value.slice(0, 8) : value;
+    }
+  }
+  
+  function updateStageTime(idx, unit, value) {
+    const v = parseInt(value) || 0;
+    const cur = editingStages[idx].sec;
+    if (unit === 'min') {
+      editingStages[idx].sec = v * 60 + (cur % 60);
+    } else {
+      editingStages[idx].sec = Math.floor(cur / 60) * 60 + Math.min(59, v);
+    }
+    updateTotalTime();
+  }
+  
+  function deleteStage(idx) {
+    editingStages.splice(idx, 1);
+    renderStageList();
+  }
+  
+  function addStage() {
+    editingStages.push({ name: '새 단계', sec: 180, side: 'pro', short: '새 단계' });
+    renderStageList();
+  }
+  
+  function updateTotalTime() {
+    const total = editingStages.reduce((sum, s) => sum + s.sec, 0);
+    const min = Math.floor(total / 60);
+    const sec = total % 60;
+    document.getElementById('totalTime').textContent =
+      `📊 ${editingStages.length}개 단계 · 총 발언시간 ${min}분 ${sec}초`;
+  }
+  
+  function saveSettings() {
+    for (const s of editingStages) {
+      if (!s.name.trim()) { alert('단계 이름을 모두 입력해주세요.'); return; }
+      if (s.sec <= 0) { alert(`"${s.name}" 단계의 시간을 1초 이상으로 설정해주세요.`); return; }
+    }
+    
+    stages = JSON.parse(JSON.stringify(editingStages));
+    prepConfig.pro = Math.round(parseFloat(document.getElementById('proPrepInput').value || 0) * 60);
+    prepConfig.con = Math.round(parseFloat(document.getElementById('conPrepInput').value || 0) * 60);
+    prepTime = { pro: prepConfig.pro, con: prepConfig.con };
+    
+    activePaletteKey = editingPaletteKey;
+    applyPalette(activePaletteKey);
+    showIntroOnStart = document.getElementById('introToggle').checked;
+    
+    currentStage = -1;
+    timeLeft = 0;
+    
+    buildProgress();
+    updateDisplay();
+    document.getElementById('settingsModal').classList.remove('show');
+  }
+  
+  // ========== HTML 다운로드 ==========
+  function downloadHTML() {
+    try {
+      // 현재 입력값을 HTML 속성에 반영 (다운로드 후 열었을 때 그대로 보이도록)
+      document.getElementById('topicInput').setAttribute('value', document.getElementById('topicInput').value);
+      document.getElementById('proName').setAttribute('value', document.getElementById('proName').value);
+      document.getElementById('conName').setAttribute('value', document.getElementById('conName').value);
+      
+      const html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      const today = new Date();
+      const dateStr = `${today.getFullYear()}${String(today.getMonth()+1).padStart(2,'0')}${String(today.getDate()).padStart(2,'0')}`;
+      const filename = `CEDA_토론_진행도구_${dateStr}.html`;
+      
+      // 방법 1: Blob 다운로드
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        } catch(e) {}
+      }, 200);
+      
+      // 토스트 알림
+      showToast('✓ HTML 파일이 다운로드되었습니다');
+    } catch (e) {
+      // 방법 2: 다운로드가 차단된 경우, 새 창으로 열기
+      try {
+        const html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+        const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const w = window.open(url, '_blank');
+        if (w) {
+          showToast('새 창이 열렸습니다. Ctrl+S(Mac: ⌘+S)로 저장해주세요');
+        } else {
+          showToast('팝업이 차단되었습니다. 브라우저에서 팝업을 허용해주세요');
+        }
+      } catch (e2) {
+        showToast('다운로드 실패: ' + e2.message);
+      }
+    }
+  }
+  
+  function showToast(msg) {
+    let toast = document.getElementById('downloadToast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'downloadToast';
+      toast.style.cssText = 'position:fixed;top:8vh;left:50%;transform:translateX(-50%);background:#22c55e;color:#fff;padding:1.5vh 3vw;border-radius:1vh;font-size:2vh;font-weight:700;z-index:9999;box-shadow:0 4px 20px rgba(0,0,0,0.4);transition:opacity 0.3s;opacity:0;pointer-events:none';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = msg;
+    toast.style.opacity = '1';
+    setTimeout(() => { toast.style.opacity = '0'; }, 2500);
+  }
+  
+  // ========== 키보드 ==========
+  document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (document.getElementById('settingsModal').classList.contains('show')) return;
+    if (!document.getElementById('introOverlay').classList.contains('hidden')) {
+      if (e.code === 'Enter' || e.code === 'Space') { e.preventDefault(); closeIntro(); }
+      return;
+    }
+    if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+    else if (e.code === 'ArrowRight') { e.preventDefault(); nextStage(); }
+    else if (e.code === 'ArrowLeft') { e.preventDefault(); prevStage(); }
+  });
+  
+  // ========== 초기화 ==========
+  applyPalette(activePaletteKey);
+  buildProgress();
+  updateDisplay();
+  if (!showIntroOnStart) closeIntro();
+</script>
+
+</body></html>
